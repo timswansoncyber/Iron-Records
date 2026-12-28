@@ -517,6 +517,60 @@ async function save() {
   scheduleNotionSync();
 }
 
+// ─── SUPERSETS ───────────────────────────────────────────────────────────────
+// Weights are in pounds. A normal set is "weight × reps". In a superset, an arrow
+// separates the exercises inside the load, reps and RIR fields ("5 → 6"), and the
+// set as a whole reads "weight × reps → weight × reps".
+
+const SUPERSET_FIELDS = ['load', 'reps', 'rir'];
+
+// Typing x (or ->) between two values means a superset: "5 x 6" becomes "5 → 6"
+function normalizeSupersetValue(value) {
+  return String(value || '').replace(/(\d[sp]?|bw|fail(?:ure)?)\s*(?:x|×|-+>|→)\s*(?=\d|bw|fail)/gi, '$1 → ');
+}
+
+function normalizeSupersets(data) {
+  let changed = false;
+  ALL_BLOCKS.forEach(block => (data[block] || []).forEach(session => {
+    (session.exercises || []).forEach(ex => ex.sets.forEach(set => SUPERSET_FIELDS.forEach(field => {
+      const value = normalizeSupersetValue(set[field]);
+      if (value === String(set[field] || '')) return;
+      set[field] = value;
+      changed = true;
+    })));
+  }));
+  return changed;
+}
+
+// Splits a set into one { load, reps, rir } per exercise; a single value covers them all
+function supersetParts(set) {
+  const [loads, reps, rirs] = SUPERSET_FIELDS.map(field => normalizeSupersetValue(set[field]).split(' → '));
+  const count = Math.max(loads.length, reps.length, rirs.length);
+  const pick = (values, i) => (values[i] ?? values[values.length - 1]).trim();
+  return Array.from({ length: count }, (_, i) => ({
+    load: pick(loads, i), reps: pick(reps, i), rir: pick(rirs, i), sharedRir: rirs.length === 1,
+  }));
+}
+
+function formatSetResult(set) {
+  const parts = supersetParts(set);
+  return parts.map((part, i) => {
+    const showRir = part.rir && (!part.sharedRir || i === parts.length - 1);
+    return `${part.load || '?'} × ${part.reps || '?'}${showRir ? ` @${part.rir}` : ''}`;
+  }).join(' → ');
+}
+
+async function migrateSupersets() {
+  const before = cloneState(state);
+  if (!normalizeSupersets(state)) return;
+  const converted = state;
+  state = before;
+  await createAutoBackup('pre-superset-arrows', true);
+  state = converted;
+  await save();
+  renderBlock();
+}
+
 // ─── NOTION SYNC ─────────────────────────────────────────────────────────────
 // One-way mirror: app -> relay (sync/worker.js) -> Notion. The relay address and
 // key are stored on this device only and are never part of a backup.
@@ -562,14 +616,13 @@ function ensureSessionIds() {
 }
 
 function isLoggedSet(set) {
-  return !!(String(set.load || '').trim() || String(set.reps || '').trim());
+  return !!String(set.reps || '').trim(); // a weight with no reps is planned, not done
 }
 
 function formatSetForNotion(set) {
-  // Arrows are left alone: they mean supersets in the user's own entries
   const target = set.target ? ` [target ${set.target}]` : '';
   const notes = set.notes ? ` (${set.notes})` : '';
-  return `${set.load || '?'} × ${set.reps || '?'}${set.rir ? ` @${set.rir}` : ''}${target}${notes}`;
+  return `${formatSetResult(set)}${target}${notes}`;
 }
 
 function sessionForNotion(block, session) {
@@ -879,6 +932,7 @@ async function restoreAutoBackup() {
   if (!confirm(`Restore the automatic snapshot from ${formatSnapshotLabel(chosen.createdAt)}? This will replace your current data.`)) return;
   await createAutoBackup('pre-auto-restore', true);
   state = cloneState(chosen.payload.data || chosen.payload);
+  normalizeSupersets(state);
   await save();
   renderTabs();
   if (currentBlock === 'HISTORY') renderHistory();
@@ -903,6 +957,7 @@ function importBackup() {
       if (!confirm(`This will replace all current data with the backup from ${parsed.exported ? new Date(parsed.exported).toLocaleDateString() : 'unknown date'}. Continue?`)) return;
       await createAutoBackup('pre-import-restore', true);
       state = imported;
+      normalizeSupersets(state);
       await save();
       renderTabs();
       if (currentBlock === 'HISTORY') renderHistory();
@@ -1005,8 +1060,8 @@ function renderPrevSessionPanel(si) {
 
   const exHtml = prev.exercises.map(ex => {
     const chips = ex.sets.map((set, i) => {
-      const targetHtml = set.target ? `<span class="chip-target">→ ${set.target}</span>` : '';
-      return `<span class="prev-set-chip">${i+1}: ${set.load||'?'} × ${set.reps||'?'} @${set.rir||'?'}${targetHtml}</span>`;
+      const targetHtml = set.target ? `<span class="chip-target">TARGET ${set.target}</span>` : '';
+      return `<span class="prev-set-chip">${i+1}: ${formatSetResult(set)}${targetHtml}</span>`;
     }).join('');
     return `<div class="prev-ex-block">
       <div class="prev-ex-name">${ex.name}</div>
@@ -1063,6 +1118,12 @@ function loadIncrementFor(setLoad) {
 }
 
 function buildTargetFromSet(set) {
+  const parts = supersetParts(set);
+  if (parts.length > 1) {
+    const targets = parts.map(buildTargetFromSet);
+    return targets.every(Boolean) ? targets.join(' → ') : set.target || '';
+  }
+
   const load = parseLoadValue(set.load);
   const reps = parsePrimaryNumber(set.reps);
   if (!load || reps === null) return set.target || '';
@@ -1182,9 +1243,9 @@ function renderSet(si, ei, seti, set) {
   const isFailure = (set.rir||'').toLowerCase().includes('fail');
   return `<tr>
     <td class="set-num">${seti + 1}</td>
-    <td><input class="set-input" value="${set.load}" placeholder="–" oninput="updateSet(${si},${ei},${seti},'load',this.value)"></td>
-    <td><input class="set-input" value="${set.reps}" placeholder="–" oninput="updateSet(${si},${ei},${seti},'reps',this.value)"></td>
-    <td><input class="set-input ${isFailure ? 'rir-failure' : ''}" value="${set.rir}" placeholder="–" oninput="updateSet(${si},${ei},${seti},'rir',this.value)"></td>
+    <td><input class="set-input" value="${set.load}" placeholder="–" oninput="updateSet(${si},${ei},${seti},'load',this.value)" onchange="finishSetInput(this,${si},${ei},${seti},'load')"></td>
+    <td><input class="set-input" value="${set.reps}" placeholder="–" oninput="updateSet(${si},${ei},${seti},'reps',this.value)" onchange="finishSetInput(this,${si},${ei},${seti},'reps')"></td>
+    <td><input class="set-input ${isFailure ? 'rir-failure' : ''}" value="${set.rir}" placeholder="–" oninput="updateSet(${si},${ei},${seti},'rir',this.value)" onchange="finishSetInput(this,${si},${ei},${seti},'rir')"></td>
     <td><input class="set-input notes-input" value="${set.notes}" placeholder="cues, feel…" oninput="updateSet(${si},${ei},${seti},'notes',this.value)"></td>
     <td><input class="set-input target-input" value="${set.target}" placeholder="next target…" oninput="updateSet(${si},${ei},${seti},'target',this.value)"></td>
     <td><button class="btn btn-danger" style="padding:2px 6px;font-size:10px" onclick="deleteSet(${si},${ei},${seti})">✕</button></td>
@@ -1528,6 +1589,13 @@ function deleteSet(si, ei, seti) {
   save(); renderBlock();
 }
 
+function finishSetInput(input, si, ei, seti, field) {
+  const value = normalizeSupersetValue(input.value);
+  if (value === input.value) return;
+  input.value = value;
+  updateSet(si, ei, seti, field, value);
+}
+
 function updateSet(si, ei, seti, field, val) {
   state[currentBlock][si].exercises[ei].sets[seti][field] = val;
   save();
@@ -1570,6 +1638,7 @@ async function init() {
   } else {
     updateBackupStatus();
   }
+  await migrateSupersets();
   await loadNotionSync();
 }
 
@@ -1591,7 +1660,7 @@ init().catch(err => {
   } else {
     updateBackupStatus();
   }
-  loadNotionSync();
+  migrateSupersets().then(loadNotionSync);
 });
 
 if ('serviceWorker' in navigator) {
