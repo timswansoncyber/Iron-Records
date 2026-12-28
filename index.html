@@ -638,12 +638,34 @@ async function convertToSuperset(si, ei) {
   renderBlock();
 }
 
-async function migrateSupersets() {
+// One-off corrections to mistyped sets. Each applies only while the typo is still there.
+const TYPO_FIXES = [
+  { block: 'Legs', date: '2026-04-13', exercise: 'Leg Curl', set: 2, field: 'reps', from: /^60$/, to: '6' },
+  { block: 'Legs', date: '2026-07-25', exercise: 'Hack Squat', set: 2, field: 'rir', from: /^i$/i, to: '1' },
+  { block: 'Shoulders / Arms', date: '2026-08-28', exercise: 'DB Curls', set: 1, field: 'reps', from: /^(?:-+>|→)\s*6$/, to: '6 → 6' },
+];
+
+function fixTypos(data) {
+  let changed = false;
+  TYPO_FIXES.forEach(fix => (data[fix.block] || []).filter(s => s.date === fix.date).forEach(session => {
+    (session.exercises || []).filter(ex => ex.name === fix.exercise).forEach(ex => {
+      const set = ex.sets[fix.set];
+      if (!set || !fix.from.test(String(set[fix.field] || '').trim())) return;
+      set[fix.field] = fix.to;
+      changed = true;
+    });
+  }));
+  return changed;
+}
+
+async function migrateSavedSets() {
   const before = cloneState(state);
-  if (!normalizeSupersets(state)) return;
+  const arrows = normalizeSupersets(state);
+  const typos = fixTypos(state);
+  if (!arrows && !typos) return;
   const converted = state;
   state = before;
-  await createAutoBackup('pre-superset-arrows', true);
+  await createAutoBackup(arrows ? 'pre-superset-arrows' : 'pre-typo-fix', true);
   state = converted;
   await save();
   renderBlock();
@@ -1786,7 +1808,7 @@ async function init() {
   } else {
     updateBackupStatus();
   }
-  await migrateSupersets();
+  await migrateSavedSets();
   await loadNotionSync();
 }
 
@@ -1808,7 +1830,7 @@ init().catch(err => {
   } else {
     updateBackupStatus();
   }
-  migrateSupersets().then(loadNotionSync);
+  migrateSavedSets().then(loadNotionSync);
 });
 
 if ('serviceWorker' in navigator) {
