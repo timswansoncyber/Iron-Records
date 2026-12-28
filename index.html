@@ -582,6 +582,62 @@ function renderExerciseName(ex) {
   ).join('');
 }
 
+// Supersets logged before the two-row layout: "A x B" names or arrows in the sets
+function looksLikeOldSuperset(ex) {
+  if (supersetNames(ex)) return false;
+  return /\s[x×]\s/i.test(ex.name) || ex.sets.some(set => supersetParts(set).length > 1);
+}
+
+// "Pronated X Supinated EZ Bar Curls" -> ["Pronated EZ Bar Curls", "Supinated EZ Bar Curls"]
+function guessSupersetNames(name) {
+  const names = name.split(/\s+[x×]\s+/i).map(n => n.trim());
+  const last = names[names.length - 1].split(/\s+/);
+  return names.map(n => {
+    const words = n.split(/\s+/);
+    return words.length < last.length ? [...words, ...last.slice(words.length)].join(' ') : n;
+  });
+}
+
+function splitSetForSuperset(set, count) {
+  const [loads, reps, rirs] = SUPERSET_FIELDS.map(field => normalizeSupersetValue(set[field]).split(' → '));
+  const join = values => values.some(Boolean) ? values.join(' → ') : '';
+  const legs = values => Array.from({ length: count }, (_, i) => values[i] || '');
+  set.load = join(loads.length === 1 ? Array(count).fill(loads[0]) : legs(loads));
+  set.reps = join(legs(reps));
+  // one RIR described the end of the superset, so it belongs to the last exercise
+  set.rir = join(rirs.length === 1 ? [...Array(count - 1).fill(''), rirs[0]] : legs(rirs));
+}
+
+async function convertToSuperset(si, ei) {
+  const block = currentBlock;
+  const oldName = state[block][si].exercises[ei].name;
+  const matches = state[block].flatMap(s => s.exercises.filter(ex => ex.name === oldName));
+  const guesses = guessSupersetNames(oldName);
+  const count = Math.max(2, guesses.length, ...matches.flatMap(ex => ex.sets.map(set => supersetParts(set).length)));
+
+  const names = [];
+  for (let i = 0; i < count; i++) {
+    const name = prompt(`Name of exercise ${String.fromCharCode(65 + i)} in this superset:`, guesses[i] || '');
+    if (name === null || !name.trim()) return;
+    names.push(name.trim().replace(/\s*→\s*/g, ' '));
+  }
+  const times = `${matches.length} time${matches.length === 1 ? '' : 's'}`;
+  if (!confirm(`Convert "${oldName}" to a superset?\n\n${names.map((n, i) => `${String.fromCharCode(65 + i)}: ${n}`).join('\n')}\n\nIt appears ${times} in ${block}, and all of them will be updated. A snapshot is saved first.`)) return;
+
+  await createAutoBackup('pre-superset-convert', true);
+  matches.forEach(ex => {
+    ex.name = names.join(' → ');
+    ex.sets.forEach(set => splitSetForSuperset(set, count));
+  });
+  if (customExerciseLibrary[block]) {
+    customExerciseLibrary[block] = customExerciseLibrary[block].filter(n => n !== oldName);
+    await saveCustomExerciseLibrary();
+  }
+  for (const name of names) await ensureExerciseInLibrary(block, name);
+  await save();
+  renderBlock();
+}
+
 async function migrateSupersets() {
   const before = cloneState(state);
   if (!normalizeSupersets(state)) return;
@@ -1246,6 +1302,7 @@ function renderExercise(si, ei, ex) {
         <span class="drag-handle" onpointerdown="startExerciseDrag(event,${si},${ei})" title="Drag to reorder">⠿</span>
         <span class="exercise-label">${renderExerciseName(ex)} ${ex.unclear ? '<span class="unclear-badge">UNCLEAR</span>' : ''}</span>
       </span>
+      ${looksLikeOldSuperset(ex) ? `<button class="btn btn-ghost btn-small" style="margin-left:auto" onclick="convertToSuperset(${si},${ei})">⇄ CONVERT TO SUPERSET</button>` : ''}
       <button class="btn btn-danger btn-small" onclick="deleteExercise(${si},${ei})">✕</button>
     </div>
     <div class="table-scroll">
