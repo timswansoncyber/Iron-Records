@@ -165,6 +165,14 @@
     font-family: 'DM Mono', monospace; letter-spacing: 1px; margin-left: 8px;
   }
 
+  /* SUPERSETS */
+  .superset-line { display: block; line-height: 1.6; }
+  .superset-letter { color: var(--accent); margin-right: 6px; }
+  .superset-row td { border-top: none; }
+  .add-exercise-row { flex-wrap: wrap; }
+  .superset-second { flex-basis: 100%; }
+  .superset-second[hidden] { display: none; }
+
   /* EXERCISE REORDERING */
   .drag-handle {
     cursor: grab; color: var(--muted); font-size: 18px; line-height: 1;
@@ -558,6 +566,20 @@ function formatSetResult(set) {
     const showRir = part.rir && (!part.sharedRir || i === parts.length - 1);
     return `${part.load || '?'} × ${part.reps || '?'}${showRir ? ` @${part.rir}` : ''}`;
   }).join(' → ');
+}
+
+// A superset exercise is named "First → Second" and logs one row per exercise in each set
+function supersetNames(ex) {
+  const names = String(ex.name || '').split(' → ');
+  return names.length > 1 ? names : null;
+}
+
+function renderExerciseName(ex) {
+  const names = supersetNames(ex);
+  if (!names) return ex.name;
+  return names.map((name, i) =>
+    `<span class="superset-line"><span class="superset-letter">${String.fromCharCode(65 + i)}</span>${name}</span>`
+  ).join('');
 }
 
 async function migrateSupersets() {
@@ -1203,6 +1225,8 @@ function renderSession(session, si) {
           ${getExerciseOptions(currentBlock).map(e => `<option value="${e}">`).join('')}
         </datalist>
         <button class="btn btn-ghost btn-small" onclick="addExercise(${si})">+ ADD</button>
+        <button class="btn btn-ghost btn-small" onclick="toggleSupersetInput(${si})">⇄ SUPERSET</button>
+        <input class="exercise-select-input superset-second" id="exInput2-${si}" list="exList-${si}" placeholder="Superset with…" hidden>
       </div>
       <div class="session-actions">
         <button class="btn btn-ghost btn-small" onclick="generateTargetsForSession(${si})">◎ GENERATE TARGETS</button>
@@ -1214,12 +1238,13 @@ function renderSession(session, si) {
 }
 
 function renderExercise(si, ei, ex) {
+  const names = supersetNames(ex);
   return `
   <div class="exercise-block" data-si="${si}" data-ei="${ei}">
     <div class="exercise-name-row">
       <span class="exercise-name-left">
         <span class="drag-handle" onpointerdown="startExerciseDrag(event,${si},${ei})" title="Drag to reorder">⠿</span>
-        <span class="exercise-label">${ex.name} ${ex.unclear ? '<span class="unclear-badge">UNCLEAR</span>' : ''}</span>
+        <span class="exercise-label">${renderExerciseName(ex)} ${ex.unclear ? '<span class="unclear-badge">UNCLEAR</span>' : ''}</span>
       </span>
       <button class="btn btn-danger btn-small" onclick="deleteExercise(${si},${ei})">✕</button>
     </div>
@@ -1229,7 +1254,9 @@ function renderExercise(si, ei, ex) {
         <th>#</th><th>LOAD</th><th>REPS</th><th>RIR</th><th>NOTES</th><th>NEXT TARGET</th><th></th>
       </tr></thead>
       <tbody>
-        ${ex.sets.map((set, seti) => renderSet(si, ei, seti, set)).join('')}
+        ${ex.sets.map((set, seti) => names
+          ? renderSupersetSet(si, ei, seti, set, names)
+          : renderSet(si, ei, seti, set)).join('')}
         <tr class="add-set-row"><td colspan="7">
           <button class="btn btn-ghost btn-small" onclick="addSet(${si},${ei})">+ set</button>
         </td></tr>
@@ -1250,6 +1277,24 @@ function renderSet(si, ei, seti, set) {
     <td><input class="set-input target-input" value="${set.target}" placeholder="next target…" oninput="updateSet(${si},${ei},${seti},'target',this.value)"></td>
     <td><button class="btn btn-danger" style="padding:2px 6px;font-size:10px" onclick="deleteSet(${si},${ei},${seti})">✕</button></td>
   </tr>`;
+}
+
+function renderSupersetSet(si, ei, seti, set, names) {
+  const span = `rowspan="${names.length}"`;
+  return names.map((name, leg) => {
+    const field = f => {
+      const value = String(set[f] || '').split(' → ')[leg] || '';
+      const failed = f === 'rir' && value.toLowerCase().includes('fail') ? 'rir-failure' : '';
+      return `<td><input class="set-input ${failed}" value="${value}" placeholder="–" aria-label="${name} ${f}" oninput="updateSupersetSet(${si},${ei},${seti},'${f}',${leg},this.value)"></td>`;
+    };
+    return `<tr class="${leg ? 'superset-row' : ''}">
+      <td class="set-num">${seti + 1}${String.fromCharCode(65 + leg)}</td>
+      ${SUPERSET_FIELDS.map(field).join('')}
+      ${leg ? '' : `<td ${span}><input class="set-input notes-input" value="${set.notes}" placeholder="cues, feel…" oninput="updateSet(${si},${ei},${seti},'notes',this.value)"></td>
+      <td ${span}><input class="set-input target-input" value="${set.target}" placeholder="next target…" oninput="updateSet(${si},${ei},${seti},'target',this.value)"></td>
+      <td ${span}><button class="btn btn-danger" style="padding:2px 6px;font-size:10px" onclick="deleteSet(${si},${ei},${seti})">✕</button></td>`}
+    </tr>`;
+  }).join('');
 }
 
 // ─── ACTIONS ─────────────────────────────────────────────────────────────────
@@ -1349,7 +1394,7 @@ function renderExerciseReadOnly(ex) {
   return `
   <div class="exercise-block">
     <div class="exercise-name-row">
-      <span class="exercise-label">${ex.name} ${ex.unclear ? '<span class="unclear-badge">UNCLEAR</span>' : ''}</span>
+      <span class="exercise-label">${renderExerciseName(ex)} ${ex.unclear ? '<span class="unclear-badge">UNCLEAR</span>' : ''}</span>
     </div>
     <div class="table-scroll">
     <table class="sets-table">
@@ -1451,11 +1496,22 @@ function deleteSession(si) {
   save(); renderBlock();
 }
 
+function toggleSupersetInput(si) {
+  const second = document.getElementById(`exInput2-${si}`);
+  second.hidden = !second.hidden;
+  if (second.hidden) second.value = '';
+  else second.focus();
+}
+
 async function addExercise(si) {
   const input = document.getElementById(`exInput-${si}`);
-  const name = input.value.trim();
-  if (!name) return;
-  await ensureExerciseInLibrary(currentBlock, name);
+  const second = document.getElementById(`exInput2-${si}`);
+  const inputs = second.hidden ? [input] : [input, second];
+  const missing = inputs.find(el => !el.value.trim());
+  if (missing) { missing.focus(); return; }
+  const names = inputs.map(el => el.value.trim());
+  const name = names.join(' → ');
+  for (const n of names) await ensureExerciseInLibrary(currentBlock, n);
   state[currentBlock][si].exercises.push({ name, sets: [createEmptySet()] });
   input.value = '';
   save(); renderBlock();
@@ -1489,8 +1545,7 @@ function startExerciseDrag(e, si, ei) {
 
   const ghost = document.createElement('div');
   ghost.className = 'exercise-drag-ghost';
-  const label = sourceBlock.querySelector('.exercise-label');
-  ghost.textContent = label ? label.textContent.trim() : 'EXERCISE';
+  ghost.textContent = state[currentBlock][si].exercises[ei].name;
   ghost.style.left = e.clientX + 'px';
   ghost.style.top = e.clientY + 'px';
   document.body.appendChild(ghost);
@@ -1587,6 +1642,13 @@ function addSet(si, ei) {
 function deleteSet(si, ei, seti) {
   state[currentBlock][si].exercises[ei].sets.splice(seti, 1);
   save(); renderBlock();
+}
+
+function updateSupersetSet(si, ei, seti, field, leg, val) {
+  const exercise = state[currentBlock][si].exercises[ei];
+  const current = String(exercise.sets[seti][field] || '').split(' → ');
+  const values = supersetNames(exercise).map((_, i) => i === leg ? val.trim() : current[i] || '');
+  updateSet(si, ei, seti, field, values.some(Boolean) ? values.join(' → ') : '');
 }
 
 function finishSetInput(input, si, ei, seti, field) {
