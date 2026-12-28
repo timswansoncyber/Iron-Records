@@ -656,7 +656,10 @@ async function migrateSupersets() {
 const NOTION_CONFIG_KEY = 'notionSyncConfig';
 const NOTION_SYNCED_KEY = 'notionSynced';
 const NOTION_SYNC_DEBOUNCE_MS = 8000;
-const NOTION_BATCH_SIZE = 10;
+// Notion allows about 3 requests a second and each session takes 2
+const NOTION_BATCH_SIZE = 5;
+const NOTION_BATCH_PAUSE_MS = 3000;
+const NOTION_RETRY_WAITS_MS = [15000, 30000, 60000, 60000];
 
 let notionConfig = null;
 let notionSynced = {}; // session id -> JSON last accepted by Notion
@@ -725,11 +728,36 @@ function scheduleNotionSync(delay = NOTION_SYNC_DEBOUNCE_MS) {
   notionSyncTimer = setTimeout(syncNotion, delay);
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Sends one batch; if Notion asks us to slow down, waits and tries again
+async function sendNotionBatch(config, batch) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(config.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.key}` },
+      body: JSON.stringify({
+        upserts: batch.filter(p => p.json).map(p => JSON.parse(p.json)),
+        deletes: batch.filter(p => !p.json).map(p => p.id),
+      }),
+    });
+    if (res.ok) return;
+    const body = await res.json().catch(() => ({}));
+    const message = body.error || `Relay returned ${res.status}`;
+    if (!/rate limit/i.test(message) || attempt >= NOTION_RETRY_WAITS_MS.length) throw new Error(message);
+    setNotionStatus('WAITING…');
+    await sleep(NOTION_RETRY_WAITS_MS[attempt]);
+  }
+}
+
 async function syncNotion() {
   if (!notionConfig) return null;
   if (notionSyncing) { scheduleNotionSync(); return null; }
   clearTimeout(notionSyncTimer);
   notionSyncing = true;
+  const config = notionConfig;
   try {
     if (ensureSessionIds()) await storageSet('state', state);
 
@@ -744,25 +772,21 @@ async function syncNotion() {
     ];
 
     for (let i = 0; i < pending.length; i += NOTION_BATCH_SIZE) {
+      if (i) await sleep(NOTION_BATCH_PAUSE_MS);
+      if (notionConfig !== config) return null; // disconnected meanwhile
       setNotionStatus(`SYNCING ${i}/${pending.length}`);
       const batch = pending.slice(i, i + NOTION_BATCH_SIZE);
-      const res = await fetch(notionConfig.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${notionConfig.key}` },
-        body: JSON.stringify({
-          upserts: batch.filter(p => p.json).map(p => JSON.parse(p.json)),
-          deletes: batch.filter(p => !p.json).map(p => p.id),
-        }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `Relay returned ${res.status}`);
-      }
+      await sendNotionBatch(config, batch);
       batch.forEach(p => {
         if (p.json) notionSynced[p.id] = p.json;
         else delete notionSynced[p.id];
       });
       await storageSet(NOTION_SYNCED_KEY, notionSynced);
+      // the connection works, so remember it even if a later batch fails
+      if (!config.verified) {
+        config.verified = true;
+        await storageSet(NOTION_CONFIG_KEY, config);
+      }
     }
     setNotionStatus(`✓ ${formatTime(Date.now())}`);
     return null;
@@ -798,12 +822,17 @@ async function openNotionSync() {
 
   notionConfig = { url, key };
   const err = await syncNotion();
+  if (err && notionConfig?.verified) {
+    alert('Connected, but not everything has been sent yet: ' + err.message + '\n\nThe rest will be sent the next time you open the app.');
+    return;
+  }
   if (err) {
     notionConfig = null;
     setNotionStatus('');
     alert('Could not connect to Notion: ' + err.message);
     return;
   }
+  if (!notionConfig) return;
   await storageSet(NOTION_CONFIG_KEY, notionConfig);
   alert('Connected. Your workouts are now in Notion and will sync automatically.');
 }
