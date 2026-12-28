@@ -165,6 +165,13 @@
     font-family: 'DM Mono', monospace; letter-spacing: 1px; margin-left: 8px;
   }
 
+  /* DELOAD */
+  .deload-badge {
+    font-family: 'DM Mono', monospace; font-size: 9px; letter-spacing: 1px; margin-left: 10px;
+    padding: 2px 6px; border-radius: 2px; color: #7eb8f7; background: rgba(126,184,247,0.12);
+  }
+  .btn.deload-on { color: #7eb8f7; border-color: #7eb8f7; }
+
   /* SUPERSETS */
   .superset-line { display: block; line-height: 1.6; }
   .superset-letter { color: var(--accent); margin-right: 6px; }
@@ -735,10 +742,11 @@ function sessionForNotion(block, session) {
   if (!exercises.length) return null;
   return {
     id: session.id,
-    name: `${block} · ${formatDate(session.date)}`,
+    // Notion's Deload column looks for this word in the name
+    name: `${block} · ${formatDate(session.date)}${session.deload ? ' · DELOAD' : ''}`,
     date: session.date || null,
     workout: block,
-    log: exercises.map(ex => `${ex.name}: ${ex.sets.map(formatSetForNotion).join(', ')}`).join('\n'),
+    log: (session.deload ? 'DELOAD (lighter on purpose)\n' : '') + exercises.map(ex => `${ex.name}: ${ex.sets.map(formatSetForNotion).join(', ')}`).join('\n'),
     exercises: exercises.length,
     sets: exercises.reduce((total, ex) => total + ex.sets.length, 0),
   };
@@ -1167,9 +1175,9 @@ function renderBlock() {
 
 function getPrevSession(currentIndex) {
   const sessions = state[currentBlock] || [];
-  // sessions are stored oldest-first; find the closest session before currentIndex
+  // sessions are stored oldest-first; find the closest normal (non-deload) session before currentIndex
   for (let i = currentIndex - 1; i >= 0; i--) {
-    if (sessions[i]) return sessions[i];
+    if (sessions[i] && !sessions[i].deload) return sessions[i];
   }
   return null;
 }
@@ -1273,6 +1281,7 @@ function buildTargetFromSet(set) {
 function findPreviousExercise(si, exerciseName) {
   for (let i = si - 1; i >= 0; i--) {
     const prevSession = state[currentBlock]?.[i];
+    if (prevSession?.deload) continue; // light on purpose, so not a basis for targets
     const prevExercise = prevSession?.exercises?.find(ex => ex.name === exerciseName);
     if (prevExercise) return prevExercise;
   }
@@ -1318,7 +1327,7 @@ function renderSession(session, si) {
   <div class="session ${session.collapsed ? 'collapsed' : ''}" id="session-${si}">
     <div class="session-header" onclick="toggleSession(${si})">
       <div>
-        <span class="session-date">${formatDate(session.date)}</span>
+        <span class="session-date">${formatDate(session.date)}</span>${session.deload ? '<span class="deload-badge">DELOAD</span>' : ''}
         <span class="session-summary" style="margin-left:12px">${exCount} EXERCISES · ${setCount} SETS</span>
       </div>
       <span class="collapse-icon">▼</span>
@@ -1336,7 +1345,8 @@ function renderSession(session, si) {
         <input class="exercise-select-input superset-second" id="exInput2-${si}" list="exList-${si}" placeholder="Superset with…" hidden>
       </div>
       <div class="session-actions">
-        <button class="btn btn-ghost btn-small" onclick="generateTargetsForSession(${si})">◎ GENERATE TARGETS</button>
+        <button class="btn btn-ghost btn-small ${session.deload ? 'deload-on' : ''}" onclick="toggleDeload(${si})">${session.deload ? '✓ DELOAD' : 'MARK AS DELOAD'}</button>
+        ${session.deload ? '' : `<button class="btn btn-ghost btn-small" onclick="generateTargetsForSession(${si})">◎ GENERATE TARGETS</button>`}
         <button class="btn btn-danger btn-small" onclick="removeAllExercises(${si})">✕ REMOVE ALL EXERCISES</button>
         <button class="btn btn-danger btn-small" onclick="deleteSession(${si})">✕ DELETE SESSION</button>
       </div>
@@ -1484,7 +1494,7 @@ function renderHistory() {
           <div class="history-card-header" onclick="toggleHistoryCard('${key.replace(/'/g,"\\'")}')">
             <div class="history-card-left">
               <span class="history-block-pill ${pillClass(block)}">${block}</span>
-              <span class="history-date">${formatDate(session.date)}</span>
+              <span class="history-date">${formatDate(session.date)}</span>${session.deload ? '<span class="deload-badge">DELOAD</span>' : ''}
               <span class="history-stats">${exCount} ex · ${setCount} sets</span>
             </div>
             <span style="font-family:'DM Mono',monospace;font-size:10px;color:var(--muted)">${isExpanded ? '▲ HIDE' : '▼ EXPAND'}</span>
@@ -1568,7 +1578,7 @@ function buildDefaultExercisesForBlock(block) {
 
 function buildExercisesFromPreviousSession(block) {
   const sessions = state[block] || [];
-  const previous = sessions[sessions.length - 1];
+  const previous = sessions.filter(s => !s.deload).pop() || sessions[sessions.length - 1];
   if (previous && previous.exercises && previous.exercises.length) {
     return previous.exercises.map(ex => ({
       name: ex.name,
@@ -1596,6 +1606,13 @@ function addSession() {
   save();
   renderTabs();
   renderBlock();
+}
+
+function toggleDeload(si) {
+  const session = state[currentBlock][si];
+  if (session.deload) delete session.deload;
+  else session.deload = true;
+  save(); renderBlock();
 }
 
 function deleteSession(si) {
