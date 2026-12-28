@@ -566,7 +566,8 @@ function isLoggedSet(set) {
 }
 
 function formatSetForNotion(set) {
-  const target = set.target ? ` → ${set.target}` : '';
+  // Arrows are left alone: they mean supersets in the user's own entries
+  const target = set.target ? ` [target ${set.target}]` : '';
   const notes = set.notes ? ` (${set.notes})` : '';
   return `${set.load || '?'} × ${set.reps || '?'}${set.rir ? ` @${set.rir}` : ''}${target}${notes}`;
 }
