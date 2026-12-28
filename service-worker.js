@@ -1,4 +1,4 @@
-const CACHE_NAME = 'iron-record-v6';
+const CACHE_NAME = 'iron-record-v7';
 const APP_ASSETS = [
   './',
   './index.html',

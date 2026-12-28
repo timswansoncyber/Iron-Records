@@ -514,7 +514,178 @@ async function save() {
   await storageSet(AUTO_BACKUP_META_KEY, backupMeta);
   updateBackupStatus();
   scheduleAutoBackup('edit');
+  scheduleNotionSync();
 }
+
+// ─── NOTION SYNC ─────────────────────────────────────────────────────────────
+// One-way mirror: app -> relay (sync/worker.js) -> Notion. The relay address and
+// key are stored on this device only and are never part of a backup.
+
+const NOTION_CONFIG_KEY = 'notionSyncConfig';
+const NOTION_SYNCED_KEY = 'notionSynced';
+const NOTION_SYNC_DEBOUNCE_MS = 8000;
+const NOTION_BATCH_SIZE = 10;
+
+let notionConfig = null;
+let notionSynced = {}; // session id -> JSON last accepted by Notion
+let notionStatus = '';
+let notionSyncTimer = null;
+let notionSyncing = false;
+
+function setNotionStatus(status) {
+  notionStatus = status;
+  const el = document.getElementById('notionStatus');
+  if (el) el.textContent = notionButtonLabel();
+}
+
+function notionButtonLabel() {
+  return notionConfig ? `⇅ NOTION ${notionStatus || 'ON'}` : '⇅ CONNECT NOTION';
+}
+
+// Built from workout + date so a restored backup maps back to the same Notion rows
+function ensureSessionIds() {
+  let changed = false;
+  ALL_BLOCKS.forEach(block => {
+    const sessions = state[block] || [];
+    const used = new Set(sessions.map(s => s.id).filter(Boolean));
+    sessions.forEach(session => {
+      if (session.id) return;
+      const base = `${block.toLowerCase().replace(/[^a-z]+/g, '-')}-${session.date || 'undated'}`;
+      let id = base;
+      for (let n = 2; used.has(id); n++) id = `${base}-${n}`;
+      session.id = id;
+      used.add(id);
+      changed = true;
+    });
+  });
+  return changed;
+}
+
+function isLoggedSet(set) {
+  return !!(String(set.load || '').trim() || String(set.reps || '').trim());
+}
+
+function formatSetForNotion(set) {
+  const target = set.target ? ` → ${set.target}` : '';
+  const notes = set.notes ? ` (${set.notes})` : '';
+  return `${set.load || '?'} × ${set.reps || '?'}${set.rir ? ` @${set.rir}` : ''}${target}${notes}`;
+}
+
+function sessionForNotion(block, session) {
+  const exercises = (session.exercises || [])
+    .map(ex => ({ name: ex.name, sets: ex.sets.filter(isLoggedSet) }))
+    .filter(ex => ex.sets.length);
+  if (!exercises.length) return null;
+  return {
+    id: session.id,
+    name: `${block} · ${formatDate(session.date)}`,
+    date: session.date || null,
+    workout: block,
+    log: exercises.map(ex => `${ex.name}: ${ex.sets.map(formatSetForNotion).join(', ')}`).join('\n'),
+    exercises: exercises.length,
+    sets: exercises.reduce((total, ex) => total + ex.sets.length, 0),
+  };
+}
+
+function scheduleNotionSync(delay = NOTION_SYNC_DEBOUNCE_MS) {
+  if (!notionConfig) return;
+  clearTimeout(notionSyncTimer);
+  notionSyncTimer = setTimeout(syncNotion, delay);
+}
+
+async function syncNotion() {
+  if (!notionConfig) return null;
+  if (notionSyncing) { scheduleNotionSync(); return null; }
+  clearTimeout(notionSyncTimer);
+  notionSyncing = true;
+  try {
+    if (ensureSessionIds()) await storageSet('state', state);
+
+    const current = {};
+    ALL_BLOCKS.forEach(block => (state[block] || []).forEach(session => {
+      const row = sessionForNotion(block, session);
+      if (row) current[row.id] = JSON.stringify(row);
+    }));
+    const pending = [
+      ...Object.keys(current).filter(id => notionSynced[id] !== current[id]).map(id => ({ id, json: current[id] })),
+      ...Object.keys(notionSynced).filter(id => !current[id]).map(id => ({ id, json: null })),
+    ];
+
+    for (let i = 0; i < pending.length; i += NOTION_BATCH_SIZE) {
+      setNotionStatus(`SYNCING ${i}/${pending.length}`);
+      const batch = pending.slice(i, i + NOTION_BATCH_SIZE);
+      const res = await fetch(notionConfig.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${notionConfig.key}` },
+        body: JSON.stringify({
+          upserts: batch.filter(p => p.json).map(p => JSON.parse(p.json)),
+          deletes: batch.filter(p => !p.json).map(p => p.id),
+        }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `Relay returned ${res.status}`);
+      }
+      batch.forEach(p => {
+        if (p.json) notionSynced[p.id] = p.json;
+        else delete notionSynced[p.id];
+      });
+      await storageSet(NOTION_SYNCED_KEY, notionSynced);
+    }
+    setNotionStatus(`✓ ${formatTime(Date.now())}`);
+    return null;
+  } catch (err) {
+    console.warn('Notion sync failed', err);
+    setNotionStatus(navigator.onLine === false ? 'OFFLINE' : 'FAILED');
+    return err;
+  } finally {
+    notionSyncing = false;
+  }
+}
+
+async function openNotionSync() {
+  if (notionConfig) {
+    const choice = prompt('Notion sync is on.\n\n1. Sync now\n2. Disconnect this device\n\nEnter a number.', '1');
+    if (choice === '1') {
+      const err = await syncNotion();
+      if (err) alert('Notion sync failed: ' + err.message);
+    } else if (choice === '2') {
+      clearTimeout(notionSyncTimer);
+      notionConfig = null;
+      await storageSet(NOTION_CONFIG_KEY, null);
+      setNotionStatus('');
+    }
+    return;
+  }
+
+  const url = (prompt('Sync address (the https://….workers.dev link):') || '').trim();
+  if (!url) return;
+  if (!/^https:\/\/\S+$/.test(url)) { alert('The address must start with https://'); return; }
+  const key = (prompt('Sync key:') || '').trim();
+  if (!key) return;
+
+  notionConfig = { url, key };
+  const err = await syncNotion();
+  if (err) {
+    notionConfig = null;
+    setNotionStatus('');
+    alert('Could not connect to Notion: ' + err.message);
+    return;
+  }
+  await storageSet(NOTION_CONFIG_KEY, notionConfig);
+  alert('Connected. Your workouts are now in Notion and will sync automatically.');
+}
+
+async function loadNotionSync() {
+  notionConfig = (await storageGet(NOTION_CONFIG_KEY)) || null;
+  notionSynced = (await storageGet(NOTION_SYNCED_KEY)) || {};
+  setNotionStatus('');
+  scheduleNotionSync(1000);
+}
+
+// Send right away when the app is put in the background; catch up when it returns
+document.addEventListener('visibilitychange', () => scheduleNotionSync(0));
+window.addEventListener('online', () => scheduleNotionSync(0));
 
 // ─── DATA ───────────────────────────────────────────────────────────────────
 
@@ -786,6 +957,7 @@ function renderBlock() {
       <button class="btn btn-ghost btn-small" onclick="restoreAutoBackup()">↺ AUTO SNAPSHOTS</button>
       <button class="btn btn-ghost btn-small" onclick="exportBackup()">⬇ EXPORT BACKUP</button>
       <button class="btn btn-ghost btn-small" onclick="importBackup()">⬆ RESTORE BACKUP</button>
+      <button class="btn btn-ghost btn-small" id="notionStatus" onclick="openNotionSync()">${notionButtonLabel()}</button>
     </div>
     <div class="block-header">
       <div class="block-title">${currentBlock}</div>
@@ -1066,6 +1238,7 @@ function renderHistory() {
       <button class="btn btn-ghost btn-small" onclick="restoreAutoBackup()">↺ AUTO SNAPSHOTS</button>
       <button class="btn btn-ghost btn-small" onclick="exportBackup()">⬇ EXPORT BACKUP</button>
       <button class="btn btn-ghost btn-small" onclick="importBackup()">⬆ RESTORE BACKUP</button>
+      <button class="btn btn-ghost btn-small" id="notionStatus" onclick="openNotionSync()">${notionButtonLabel()}</button>
     </div>
     <div class="block-header">
       <div class="block-title">SESSION HISTORY</div>
@@ -1396,6 +1569,7 @@ async function init() {
   } else {
     updateBackupStatus();
   }
+  await loadNotionSync();
 }
 
 init().catch(err => {
@@ -1416,6 +1590,7 @@ init().catch(err => {
   } else {
     updateBackupStatus();
   }
+  loadNotionSync();
 });
 
 if ('serviceWorker' in navigator) {
