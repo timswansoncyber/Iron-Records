@@ -165,6 +165,10 @@
     font-family: 'DM Mono', monospace; letter-spacing: 1px; margin-left: 8px;
   }
 
+  /* EDITABLE DATE: a transparent date input sits over the text */
+  .session-date.editable { position: relative; display: inline-block; padding: 4px 0; border-bottom: 1px dashed var(--border); }
+  .session-date input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px; }
+
   /* DELOAD */
   .deload-badge {
     font-family: 'DM Mono', monospace; font-size: 9px; letter-spacing: 1px; margin-left: 10px;
@@ -654,6 +658,11 @@ const TYPO_FIXES = [
 
 function fixTypos(data) {
   let changed = false;
+  // logged on the 29th while the app still showed the 28th
+  (data['Pull'] || []).filter(s => s.id === 'pull-2026-12-28' && s.date === '2026-12-28').forEach(session => {
+    session.date = '2026-12-29';
+    changed = true;
+  });
   TYPO_FIXES.forEach(fix => (data[fix.block] || []).filter(s => s.date === fix.date).forEach(session => {
     (session.exercises || []).filter(ex => ex.name === fix.exercise).forEach(ex => {
       const set = ex.sets[fix.set];
@@ -1327,7 +1336,7 @@ function renderSession(session, si) {
   <div class="session ${session.collapsed ? 'collapsed' : ''}" id="session-${si}">
     <div class="session-header" onclick="toggleSession(${si})">
       <div>
-        <span class="session-date">${formatDate(session.date)}</span>${session.deload ? '<span class="deload-badge">DELOAD</span>' : ''}
+        <span class="session-date editable" onclick="event.stopPropagation()">${formatDate(session.date)}<input type="date" value="${session.date || ''}" aria-label="Change workout date" onclick="openDatePicker(this)" onchange="changeSessionDate(${si},this.value)"></span>${session.deload ? '<span class="deload-badge">DELOAD</span>' : ''}
         <span class="session-summary" style="margin-left:12px">${exCount} EXERCISES · ${setCount} SETS</span>
       </div>
       <span class="collapse-icon">▼</span>
@@ -1594,6 +1603,7 @@ function toggleSession(si) {
 }
 
 function addSession() {
+  refreshToday();
   const d = document.getElementById('newSessionDate').value || today();
   const targetBlock = getSuggestedNextBlock();
   currentBlock = targetBlock;
@@ -1605,6 +1615,20 @@ function addSession() {
   });
   save();
   renderTabs();
+  renderBlock();
+}
+
+function openDatePicker(input) {
+  try { input.showPicker(); } catch (err) {} // browsers without showPicker open it themselves
+}
+
+function changeSessionDate(si, date) {
+  if (date) {
+    state[currentBlock][si].date = date;
+    // sessions are stored oldest-first
+    state[currentBlock].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    save();
+  }
   renderBlock();
 }
 
@@ -1790,7 +1814,25 @@ function updateSet(si, ei, seti, field, val) {
 
 // ─── UTILS ───────────────────────────────────────────────────────────────────
 
-function today() { return new Date().toISOString().split('T')[0]; }
+// The local calendar day (toISOString would give the UTC day, which is tomorrow in the evening)
+function today() {
+  const d = new Date();
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+}
+
+let shownToday = today();
+
+// The app can stay open overnight, so move the default date on when the day changes
+function refreshToday() {
+  const now = today();
+  if (now === shownToday) return;
+  const input = document.getElementById('newSessionDate');
+  if (input && input.value === shownToday) input.value = now;
+  document.getElementById('todayBadge').textContent = formatDate(now);
+  shownToday = now;
+}
+
+document.addEventListener('visibilitychange', refreshToday);
 
 function formatDate(d) {
   if (!d) return '—';
